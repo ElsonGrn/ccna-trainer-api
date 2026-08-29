@@ -333,10 +333,15 @@ const server = http.createServer(async (req, res) => {
       const requesterId = payload ? payload.uid : null;
       const rows = stmtAllUsersForLeaderboard.all();
       const entries = rows.map((r) => {
-        let xp = 0;
-        try { xp = JSON.parse(r.state_json).xp || 0; } catch (e) { xp = 0; }
+        let xp = 0, correct = 0;
+        try {
+          const s = JSON.parse(r.state_json);
+          xp = s.xp || 0;
+          correct = s.lifetimeCorrect || 0;
+        } catch (e) { /* leave xp/correct at 0 */ }
         if (typeof xp !== "number" || !isFinite(xp)) xp = 0;
-        return { id: r.id, displayName: r.username || r.random_name || "Anonymous", xp: xp };
+        if (typeof correct !== "number" || !isFinite(correct)) correct = 0;
+        return { id: r.id, displayName: r.username || r.random_name || "Anonymous", xp: xp, correct: correct };
       });
       entries.sort((a, b) => b.xp - a.xp);
       const leaderboard = entries.map((e, i) => ({
@@ -344,6 +349,7 @@ const server = http.createServer(async (req, res) => {
         displayName: e.displayName,
         xp: e.xp,
         level: Math.floor(e.xp / 100) + 1,
+        correct: e.correct,
         isYou: requesterId !== null && e.id === requesterId
       }));
       return sendJson(res, 200, { leaderboard: leaderboard });

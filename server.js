@@ -33,6 +33,32 @@ db.exec(`
   );
 `);
 
+/* ---------- migration: add optional leaderboard-display-name columns ----------
+   username: user-chosen, shown on the leaderboard if set.
+   random_name: auto-generated once at registration, used as the anonymous
+   fallback so the leaderboard never has to expose the email. Both are
+   ALTER TABLE'd in behind an existence check so this is safe to run against
+   an already-populated production DB. */
+const usersCols = db.prepare("PRAGMA table_info(users)").all().map((c) => c.name);
+if (!usersCols.includes("username")) db.exec("ALTER TABLE users ADD COLUMN username TEXT");
+if (!usersCols.includes("random_name")) db.exec("ALTER TABLE users ADD COLUMN random_name TEXT");
+
+const NAME_ADJ = ["Swift", "Quiet", "Bright", "Rapid", "Steady", "Clever", "Bold", "Sharp", "Calm", "Eager", "Nimble", "Brave", "Cool", "Wise", "Fast"];
+const NAME_NOUN = ["Packet", "Router", "Switch", "Subnet", "Gateway", "Uplink", "Node", "Frame", "Socket", "Firewall", "Bridge", "Segment", "Relay", "Cable", "Ping"];
+function generateRandomName() {
+  const a = NAME_ADJ[crypto.randomInt(NAME_ADJ.length)];
+  const n = NAME_NOUN[crypto.randomInt(NAME_NOUN.length)];
+  const num = crypto.randomInt(100, 1000);
+  return a + " " + n + " " + num;
+}
+
+// backfill any pre-existing accounts (created before this migration) with a random_name
+const usersMissingName = db.prepare("SELECT id FROM users WHERE random_name IS NULL").all();
+if (usersMissingName.length > 0) {
+  const stmtBackfillName = db.prepare("UPDATE users SET random_name = ? WHERE id = ?");
+  usersMissingName.forEach((u) => stmtBackfillName.run(generateRandomName(), u.id));
+}
+
 /* ---------- password hashing (scrypt, built-in, no deps) ---------- */
 function hashPassword(password, saltHex) {
   const salt = saltHex ? Buffer.from(saltHex, "hex") : crypto.randomBytes(16);
@@ -110,15 +136,22 @@ function isValidEmail(email) {
 function isValidPassword(pw) {
   return typeof pw === "string" && pw.length >= 8 && pw.length <= 200;
 }
+const USERNAME_RE = /^[\p{L}\p{N} _.-]+$/u;
+function isValidUsername(trimmed) {
+  if (trimmed.length === 0) return true; // empty is allowed -- clears back to the random name
+  return trimmed.length >= 3 && trimmed.length <= 24 && USERNAME_RE.test(trimmed);
+}
 
 /* ---------- db helpers ---------- */
 const stmtGetUserByEmail = db.prepare("SELECT * FROM users WHERE email = ?");
 const stmtGetUserById = db.prepare("SELECT * FROM users WHERE id = ?");
 const stmtInsertUser = db.prepare(
-  "INSERT INTO users (email, password_hash, password_salt, state_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+  "INSERT INTO users (email, password_hash, password_salt, state_json, random_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
 );
 const stmtUpdateState = db.prepare("UPDATE users SET state_json = ?, updated_at = ? WHERE id = ?");
 const stmtUpdatePassword = db.prepare("UPDATE users SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?");
+const stmtUpdateUsername = db.prepare("UPDATE users SET username = ?, updated_at = ? WHERE id = ?");
+const stmtAllUsersForLeaderboard = db.prepare("SELECT id, username, random_name, state_json FROM users");
 
 /* ---------- HTTP plumbing ---------- */
 function readJsonBody(req) {
@@ -219,9 +252,10 @@ const server = http.createServer(async (req, res) => {
       if (Buffer.byteLength(JSON.stringify(initialState)) > MAX_STATE_BYTES) {
         return sendJson(res, 400, { error: "Progress data too large." });
       }
-      const info = stmtInsertUser.run(email, hash, salt, JSON.stringify(initialState), now, now);
+      const randomName = generateRandomName();
+      const info = stmtInsertUser.run(email, hash, salt, JSON.stringify(initialState), randomName, now, now);
       const token = signToken({ uid: Number(info.lastInsertRowid), exp: Date.now() + TOKEN_TTL_MS });
-      return sendJson(res, 201, { token: token, email: email, state: initialState });
+      return sendJson(res, 201, { token: token, email: email, state: initialState, username: null, randomName: randomName });
     }
 
     if (p === "/api/login" && req.method === "POST") {
@@ -241,7 +275,7 @@ const server = http.createServer(async (req, res) => {
       }
       clearAttempts(email);
       const token = signToken({ uid: user.id, exp: Date.now() + TOKEN_TTL_MS });
-      return sendJson(res, 200, { token: token, email: user.email, state: JSON.parse(user.state_json) });
+      return sendJson(res, 200, { token: token, email: user.email, state: JSON.parse(user.state_json), username: user.username || null, randomName: user.random_name });
     }
 
     if (p === "/api/state" && req.method === "GET") {
@@ -278,6 +312,41 @@ const server = http.createServer(async (req, res) => {
       const { hash, salt } = hashPassword(body.newPassword);
       stmtUpdatePassword.run(hash, salt, Date.now(), user.id);
       return sendJson(res, 200, { ok: true });
+    }
+
+    if (p === "/api/username" && req.method === "PUT") {
+      const user = requireAuth(req, res);
+      if (!user) return;
+      const body = await readJsonBody(req);
+      const trimmed = typeof body.username === "string" ? body.username.trim() : "";
+      if (!isValidUsername(trimmed)) {
+        return sendJson(res, 400, { error: "Name must be 3-24 characters (letters, numbers, spaces, - and . allowed), or empty to go back to an anonymous name." });
+      }
+      const toStore = trimmed.length === 0 ? null : trimmed;
+      stmtUpdateUsername.run(toStore, Date.now(), user.id);
+      return sendJson(res, 200, { username: toStore, displayName: toStore || user.random_name });
+    }
+
+    if (p === "/api/leaderboard" && req.method === "GET") {
+      const token = getBearerToken(req);
+      const payload = token ? verifyToken(token) : null;
+      const requesterId = payload ? payload.uid : null;
+      const rows = stmtAllUsersForLeaderboard.all();
+      const entries = rows.map((r) => {
+        let xp = 0;
+        try { xp = JSON.parse(r.state_json).xp || 0; } catch (e) { xp = 0; }
+        if (typeof xp !== "number" || !isFinite(xp)) xp = 0;
+        return { id: r.id, displayName: r.username || r.random_name || "Anonymous", xp: xp };
+      });
+      entries.sort((a, b) => b.xp - a.xp);
+      const leaderboard = entries.map((e, i) => ({
+        rank: i + 1,
+        displayName: e.displayName,
+        xp: e.xp,
+        level: Math.floor(e.xp / 100) + 1,
+        isYou: requesterId !== null && e.id === requesterId
+      }));
+      return sendJson(res, 200, { leaderboard: leaderboard });
     }
 
     return sendJson(res, 404, { error: "Not found" });

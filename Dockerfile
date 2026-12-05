@@ -11,5 +11,9 @@ RUN apk upgrade --no-cache \
        /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-*
 WORKDIR /app
 COPY server.js .
+# SEC-71: run as the unprivileged "node" user (uid 1000). The /app/data volume
+# must belong to 1000:1000 (one-time chown of the existing volume on rollout).
+RUN mkdir -p /app/data && chown -R node:node /app/data
+USER node
 EXPOSE 3000
 CMD ["node", "--experimental-sqlite", "server.js"]

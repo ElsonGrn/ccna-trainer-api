@@ -1,0 +1,14 @@
+# SEC-72. Checkov settings for the security workflow.
+directory:
+  - .
+framework:
+  - dockerfile
+  - secrets
+skip-path:
+  - node_modules
+  - .next
+skip-check:
+  # Health checks are configured in Coolify (HTTP check on the app), not in the image.
+  - CKV_DOCKER_2
+compact: true
+quiet: true
